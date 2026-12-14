@@ -1,0 +1,469 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Generate iOS project files
+        run: |
+          mkdir -p Sources Resources/Assets.xcassets/AppIcon.appiconset
+
+          cat << 'EOF' > project.yml
+          name: Antigravity
+          options:
+            bundleIdPrefix: com.antigravity
+            deploymentTarget:
+              iOS: "15.0"
+            xcodeVersion: "15.0"
+            generateEmptyDirectories: true
+
+          settings:
+            base:
+              MARKETING_VERSION: "1.0.0"
+              CURRENT_PROJECT_VERSION: "1"
+              SWIFT_VERSION: "5.0"
+              TARGETED_DEVICE_FAMILY: "1,2"
+              SUPPORTS_MACCATALYST: NO
+              ENABLE_BITCODE: NO
+              ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+          targets:
+            Antigravity:
+              type: application
+              platform: iOS
+              deploymentTarget: "15.0"
+              sources:
+                - path: Sources
+                - path: Resources
+                  excludes:
+                    - Info.plist
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.antigravity.webview
+                  PRODUCT_NAME: Antigravity
+                  INFOPLIST_FILE: Resources/Info.plist
+                  GENERATE_INFOPLIST_FILE: NO
+                  CODE_SIGN_STYLE: Manual
+                  CODE_SIGN_IDENTITY: ""
+                  CODE_SIGNING_REQUIRED: NO
+                  CODE_SIGNING_ALLOWED: NO
+                  DEVELOPMENT_TEAM: ""
+              scheme:
+                testTargets: []
+                gatherCoverageData: false
+          EOF
+
+          cat << 'EOF' > Sources/AppDelegate.swift
+          import UIKit
+
+          @main
+          class AppDelegate: UIResponder, UIApplicationDelegate {
+              func application(
+                  _ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+              ) -> Bool {
+                  return true
+              }
+
+              func application(
+                  _ application: UIApplication,
+                  configurationForConnecting connectingSceneSession: UISceneSession,
+                  options: UIScene.ConnectionOptions
+              ) -> UISceneConfiguration {
+                  return UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > Sources/SceneDelegate.swift
+          import UIKit
+
+          class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+              var window: UIWindow?
+
+              func scene(
+                  _ scene: UIScene,
+                  willConnectTo session: UISceneSession,
+                  options connectionOptions: UIScene.ConnectionOptions
+              ) {
+                  guard let windowScene = scene as? UIWindowScene else { return }
+                  let window = UIWindow(windowScene: windowScene)
+                  window.rootViewController = WebViewController()
+                  self.window = window
+                  window.makeKeyAndVisible()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > Sources/WebViewController.swift
+          import UIKit
+          import WebKit
+
+          final class WebViewController: UIViewController {
+              private let targetURL = URL(string: "https://antigravity.google.com/")!
+
+              private var webView: WKWebView!
+              private let progressView = UIProgressView(progressViewStyle: .bar)
+              private let refreshControl = UIRefreshControl()
+              private var progressObservation: NSKeyValueObservation?
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = .systemBackground
+                  setupWebView()
+                  setupProgressView()
+                  loadHomePage()
+              }
+
+              deinit {
+                  progressObservation?.invalidate()
+              }
+
+              private func setupWebView() {
+                  let config = WKWebViewConfiguration()
+                  config.allowsInlineMediaPlayback = true
+                  config.allowsAirPlayForMediaPlayback = true
+                  config.allowsPictureInPictureMediaPlayback = true
+                  config.mediaTypesRequiringUserActionForPlayback = []
+                  config.websiteDataStore = .default()
+                  config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
+
+                  let preferences = WKWebpagePreferences()
+                  preferences.allowsContentJavaScript = true
+                  config.defaultWebpagePreferences = preferences
+
+                  webView = WKWebView(frame: .zero, configuration: config)
+                  webView.translatesAutoresizingMaskIntoConstraints = false
+                  webView.navigationDelegate = self
+                  webView.uiDelegate = self
+                  webView.allowsBackForwardNavigationGestures = true
+                  webView.scrollView.bounces = true
+                  webView.isOpaque = false
+                  webView.backgroundColor = .systemBackground
+                  webView.scrollView.backgroundColor = .systemBackground
+
+                  refreshControl.addTarget(self, action: #selector(handleRefresh), for: .valueChanged)
+                  webView.scrollView.refreshControl = refreshControl
+
+                  view.addSubview(webView)
+                  NSLayoutConstraint.activate([
+                      webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+                      webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                      webView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+                  ])
+
+                  progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] webView, _ in
+                      guard let self else { return }
+                      let progress = Float(webView.estimatedProgress)
+                      self.progressView.isHidden = progress >= 1.0
+                      self.progressView.setProgress(progress >= 1.0 ? 0.0 : progress, animated: progress < 1.0)
+                  }
+              }
+
+              private func setupProgressView() {
+                  progressView.translatesAutoresizingMaskIntoConstraints = false
+                  progressView.trackTintColor = .clear
+                  progressView.isHidden = true
+                  view.addSubview(progressView)
+                  NSLayoutConstraint.activate([
+                      progressView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+                      progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                      progressView.heightAnchor.constraint(equalToConstant: 2)
+                  ])
+              }
+
+              private func loadHomePage() {
+                  var request = URLRequest(url: targetURL)
+                  request.cachePolicy = .useProtocolCachePolicy
+                  webView.load(request)
+              }
+
+              @objc private func handleRefresh() {
+                  if webView.url != nil {
+                      webView.reload()
+                  } else {
+                      loadHomePage()
+                  }
+              }
+
+              private func showLoadErrorAlert(_ error: Error) {
+                  let nsError = error as NSError
+                  if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+                  let alert = UIAlertController(title: "页面加载失败", message: error.localizedDescription, preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "重试", style: .default) { [weak self] _ in self?.handleRefresh() })
+                  alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+                  present(alert, animated: true)
+              }
+          }
+
+          extension WebViewController: WKNavigationDelegate {
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  refreshControl.endRefreshing()
+              }
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+                  refreshControl.endRefreshing()
+                  showLoadErrorAlert(error)
+              }
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+                  refreshControl.endRefreshing()
+                  showLoadErrorAlert(error)
+              }
+              func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                  guard let url = navigationAction.request.url else { decisionHandler(.allow); return }
+                  if let scheme = url.scheme?.lowercased(), !["http", "https", "about", "blob", "data"].contains(scheme) {
+                      if UIApplication.shared.canOpenURL(url) { UIApplication.shared.open(url) }
+                      decisionHandler(.cancel)
+                      return
+                  }
+                  decisionHandler(.allow)
+              }
+          }
+
+          extension WebViewController: WKUIDelegate {
+              func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+                  if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                      webView.load(URLRequest(url: url))
+                  }
+                  return nil
+              }
+              func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+                  let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler() })
+                  present(alert, animated: true)
+              }
+              func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+                  let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+                  alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+                  alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+                  present(alert, animated: true)
+              }
+              func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+                  let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+                  alert.addTextField { $0.text = defaultText }
+                  alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+                  alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(alert.textFields?.first?.text) })
+                  present(alert, animated: true)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > Resources/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>$(DEVELOPMENT_LANGUAGE)</string>
+            <key>CFBundleDisplayName</key>
+            <string>Antigravity</string>
+            <key>CFBundleExecutable</key>
+            <string>$(EXECUTABLE_NAME)</string>
+            <key>CFBundleIdentifier</key>
+            <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>$(PRODUCT_NAME)</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>$(MARKETING_VERSION)</string>
+            <key>CFBundleVersion</key>
+            <string>$(CURRENT_PROJECT_VERSION)</string>
+            <key>LSRequiresIPhoneOS</key>
+            <true/>
+            <key>UIApplicationSceneManifest</key>
+            <dict>
+              <key>UIApplicationSupportsMultipleScenes</key>
+              <false/>
+              <key>UISceneConfigurations</key>
+              <dict>
+                <key>UIWindowSceneSessionRoleApplication</key>
+                <array>
+                  <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>Default Configuration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+                  </dict>
+                </array>
+              </dict>
+            </dict>
+            <key>UILaunchStoryboardName</key>
+            <string>LaunchScreen</string>
+            <key>UIRequiredDeviceCapabilities</key>
+            <array>
+              <string>arm64</string>
+            </array>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+            <key>UISupportedInterfaceOrientations~ipad</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationPortraitUpsideDown</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          cat << 'EOF' > Resources/LaunchScreen.storyboard
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="21507" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <device id="retina6_12" orientation="portrait" appearance="light"/>
+              <dependencies>
+                  <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="21505"/>
+                  <capability name="Safe area layout guides" minToolsVersion="9.0"/>
+                  <capability name="System colors in document resources" minToolsVersion="11.0"/>
+                  <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+              </dependencies>
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <viewLayoutGuide key="safeArea" id="6Tk-OE-BBY"/>
+                                  <color key="backgroundColor" systemColor="systemBackgroundColor"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                      <point key="canvasLocation" x="53" y="375"/>
+                  </scene>
+              </scenes>
+              <resources>
+                  <systemColor name="systemBackgroundColor">
+                      <color white="1" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/>
+                  </systemColor>
+              </resources>
+          </document>
+          EOF
+
+          cat << 'EOF' > Resources/Assets.xcassets/Contents.json
+          {
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+
+          cat << 'EOF' > Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+          {
+            "images" : [
+              {
+                "filename" : "AppIcon.png",
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+
+      - name: Generate AppIcon
+        run: |
+          swift - << 'EOF'
+          import AppKit
+
+          let size = NSSize(width: 1024, height: 1024)
+          let rep = NSBitmapImageRep(
+              bitmapDataPlanes: nil,
+              pixelsWide: 1024,
+              pixelsHigh: 1024,
+              bitsPerSample: 8,
+              samplesPerPixel: 4,
+              hasAlpha: true,
+              isPlanar: false,
+              colorSpaceName: .deviceRGB,
+              bytesPerRow: 0,
+              bitsPerPixel: 0
+          )!
+          NSGraphicsContext.saveGraphicsState()
+          NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+          let rect = NSRect(origin: .zero, size: size)
+          let gradient = NSGradient(
+              starting: NSColor(calibratedRed: 24/255, green: 29/255, blue: 49/255, alpha: 1),
+              ending: NSColor(calibratedRed: 59/255, green: 130/255, blue: 246/255, alpha: 1)
+          )!
+          gradient.draw(in: rect, angle: 45)
+
+          let path = NSBezierPath()
+          path.lineWidth = 68
+          path.lineCapStyle = .round
+          path.lineJoinStyle = .round
+          NSColor.white.setStroke()
+          path.move(to: NSPoint(x: 290, y: 284))
+          path.line(to: NSPoint(x: 512, y: 794))
+          path.line(to: NSPoint(x: 734, y: 284))
+          path.stroke()
+
+          let bar = NSBezierPath()
+          bar.lineWidth = 68
+          bar.lineCapStyle = .round
+          bar.move(to: NSPoint(x: 390, y: 464))
+          bar.line(to: NSPoint(x: 634, y: 464))
+          bar.stroke()
+
+          NSGraphicsContext.restoreGraphicsState()
+          let pngData = rep.representation(using: .png, properties: [:])!
+          try pngData.write(to: URL(fileURLWithPath: "Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png"))
+          EOF
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project Antigravity.xcodeproj \
+            -scheme Antigravity \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            SYMROOT="$PWD/build" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf Payload Antigravity-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/Antigravity.app Payload/
+          rm -rf Payload/Antigravity.app/_CodeSignature
+          zip -qr Antigravity-unsigned.ipa Payload
+          ls -lh Antigravity-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Antigravity-unsigned-ipa
+          path: Antigravity-unsigned.ipa
+          retention-days: 30
