@@ -1,4 +1,4 @@
-name: Build Unsigned IPA
+name: Build Unsigned IPA (Chinese Patched)
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
     runs-on: macos-latest
 
     steps:
-      - name: Generate iOS project files
+      - name: Generate iOS project files with Chinese patch
         run: |
           mkdir -p Sources Resources/Assets.xcassets/AppIcon.appiconset
 
@@ -27,8 +27,8 @@ jobs:
 
           settings:
             base:
-              MARKETING_VERSION: "1.0.0"
-              CURRENT_PROJECT_VERSION: "1"
+              MARKETING_VERSION: "1.1.0"
+              CURRENT_PROJECT_VERSION: "2"
               SWIFT_VERSION: "5.0"
               TARGETED_DEVICE_FAMILY: "1,2"
               SUPPORTS_MACCATALYST: NO
@@ -127,6 +127,35 @@ jobs:
                   progressObservation?.invalidate()
               }
 
+              private func makeLocalizationUserScripts() -> [WKUserScript] {
+                  var scripts: [WKUserScript] = []
+
+                  if let dictURL = Bundle.main.url(forResource: "zh-CN-dict", withExtension: "json"),
+                     let dictJSON = try? String(contentsOf: dictURL, encoding: .utf8) {
+                      let injectDict = "window.__ANTIGRAVITY_ZH_DICT__ = \(dictJSON);"
+                      scripts.append(
+                          WKUserScript(
+                              source: injectDict,
+                              injectionTime: .atDocumentStart,
+                              forMainFrameOnly: false
+                          )
+                      )
+                  }
+
+                  if let patchURL = Bundle.main.url(forResource: "zh-patch", withExtension: "js"),
+                     let patchJS = try? String(contentsOf: patchURL, encoding: .utf8) {
+                      scripts.append(
+                          WKUserScript(
+                              source: patchJS,
+                              injectionTime: .atDocumentEnd,
+                              forMainFrameOnly: false
+                          )
+                      )
+                  }
+
+                  return scripts
+              }
+
               private func setupWebView() {
                   let config = WKWebViewConfiguration()
                   config.allowsInlineMediaPlayback = true
@@ -135,6 +164,12 @@ jobs:
                   config.mediaTypesRequiringUserActionForPlayback = []
                   config.websiteDataStore = .default()
                   config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
+
+                  let userContentController = WKUserContentController()
+                  for script in makeLocalizationUserScripts() {
+                      userContentController.addUserScript(script)
+                  }
+                  config.userContentController = userContentController
 
                   let preferences = WKWebpagePreferences()
                   preferences.allowsContentJavaScript = true
@@ -185,6 +220,7 @@ jobs:
               private func loadHomePage() {
                   var request = URLRequest(url: targetURL)
                   request.cachePolicy = .useProtocolCachePolicy
+                  request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
                   webView.load(request)
               }
 
@@ -257,13 +293,174 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > Resources/zh-patch.js
+          (function () {
+            if (window.__ANTIGRAVITY_ZH_PATCH_INSTALLED__) return;
+            window.__ANTIGRAVITY_ZH_PATCH_INSTALLED__ = true;
+
+            var rawDict = window.__ANTIGRAVITY_ZH_DICT__ || {};
+            var exactMap = new Map();
+            var lowerMap = new Map();
+
+            for (var k in rawDict) {
+              if (!Object.prototype.hasOwnProperty.call(rawDict, k)) continue;
+              var val = rawDict[k];
+              if (typeof val !== 'string' || !val) continue;
+              var trimmed = k.trim();
+              if (!trimmed) continue;
+              exactMap.set(trimmed, val);
+              var lower = trimmed.toLowerCase();
+              if (!lowerMap.has(lower)) {
+                lowerMap.set(lower, val);
+              }
+            }
+
+            var SKIP_TAGS = new Set([
+              'SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'CANVAS', 'MATH'
+            ]);
+
+            function isSkippedElement(el) {
+              var cur = el;
+              while (cur && cur.nodeType === 1) {
+                if (SKIP_TAGS.has(cur.tagName)) return true;
+                if (cur.isContentEditable) return true;
+                var cls = cur.className;
+                if (typeof cls === 'string' && (
+                  cls.indexOf('monaco-editor') !== -1 ||
+                  cls.indexOf('cm-editor') !== -1 ||
+                  cls.indexOf('CodeMirror') !== -1
+                )) {
+                  return true;
+                }
+                cur = cur.parentElement;
+              }
+              return false;
+            }
+
+            function lookup(text) {
+              if (!text) return null;
+              var trimmed = text.trim();
+              if (!trimmed || trimmed.length > 180) return null;
+              if (/^[\d\s\W_]+$/.test(trimmed)) return null;
+              var hit = exactMap.get(trimmed);
+              if (hit) return hit;
+              hit = lowerMap.get(trimmed.toLowerCase());
+              return hit || null;
+            }
+
+            function translateTextNode(node) {
+              if (!node || !node.parentElement) return;
+              if (isSkippedElement(node.parentElement)) return;
+              var orig = node.nodeValue;
+              if (!orig) return;
+              var hit = lookup(orig);
+              if (hit) {
+                var leading = orig.match(/^\s*/)[0];
+                var trailing = orig.match(/\s*$/)[0];
+                var next = leading + hit + trailing;
+                if (next !== orig) {
+                  node.nodeValue = next;
+                }
+              }
+            }
+
+            function translateAttributes(el) {
+              if (!el || el.nodeType !== 1 || isSkippedElement(el)) return;
+              var attrs = ['placeholder', 'title', 'aria-label'];
+              for (var i = 0; i < attrs.length; i++) {
+                var attr = attrs[i];
+                if (!el.hasAttribute(attr)) continue;
+                var val = el.getAttribute(attr);
+                var hit = lookup(val);
+                if (hit && hit !== val) {
+                  el.setAttribute(attr, hit);
+                }
+              }
+            }
+
+            function walk(root) {
+              if (!root) return;
+              if (root.nodeType === 3) {
+                translateTextNode(root);
+                return;
+              }
+              if (root.nodeType === 1) {
+                if (isSkippedElement(root)) return;
+                translateAttributes(root);
+              }
+              var walker = document.createTreeWalker(
+                root,
+                NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+                null
+              );
+              var node;
+              while ((node = walker.nextNode())) {
+                if (node.nodeType === 3) {
+                  translateTextNode(node);
+                } else if (node.nodeType === 1) {
+                  translateAttributes(node);
+                }
+              }
+            }
+
+            var pending = new Set();
+            var scheduled = false;
+
+            function flush() {
+              scheduled = false;
+              var items = Array.from(pending);
+              pending.clear();
+              for (var i = 0; i < items.length; i++) {
+                walk(items[i]);
+              }
+            }
+
+            function schedule(node) {
+              if (!node) return;
+              pending.add(node);
+              if (!scheduled) {
+                scheduled = true;
+                requestAnimationFrame(flush);
+              }
+            }
+
+            try { document.documentElement.lang = 'zh-CN'; } catch (e) {}
+            if (document.body) walk(document.body);
+
+            var observer = new MutationObserver(function (mutations) {
+              for (var i = 0; i < mutations.length; i++) {
+                var m = mutations[i];
+                if (m.type === 'characterData') {
+                  schedule(m.target);
+                } else if (m.type === 'attributes') {
+                  translateAttributes(m.target);
+                } else if (m.type === 'childList') {
+                  for (var j = 0; j < m.addedNodes.length; j++) {
+                    schedule(m.addedNodes[j]);
+                  }
+                }
+              }
+            });
+
+            if (document.documentElement) {
+              observer.observe(document.documentElement, {
+                childList: true,
+                subtree: true,
+                characterData: true,
+                attributes: true,
+                attributeFilter: ['placeholder', 'title', 'aria-label']
+              });
+            }
+          })();
+          EOF
+
           cat << 'EOF' > Resources/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
             <key>CFBundleDevelopmentRegion</key>
-            <string>$(DEVELOPMENT_LANGUAGE)</string>
+            <string>zh_CN</string>
             <key>CFBundleDisplayName</key>
             <string>Antigravity</string>
             <key>CFBundleExecutable</key>
@@ -382,6 +579,159 @@ jobs:
           }
           EOF
 
+      - name: Fetch and merge community Chinese localization dictionary
+        run: |
+          mkdir -p /tmp/zh-sources
+          git clone --depth 1 https://github.com/markx520/Antigravity-Chinese-Dictionary.git /tmp/zh-sources/dict || true
+          git clone --depth 1 https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization.git /tmp/zh-sources/loc || true
+
+          python3 - << 'PYEOF'
+          import json, os, re
+
+          zh_re = re.compile(r'[\u4e00-\u9fff]')
+          en_re = re.compile(r'[A-Za-z]')
+          merged = {}
+
+          def collect(obj):
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      if isinstance(k, str) and isinstance(v, str):
+                          ks, vs = k.strip(), v.strip()
+                          if 1 < len(ks) <= 180 and 1 <= len(vs) <= 200:
+                              if en_re.search(ks) and zh_re.search(vs) and '{' not in ks and '{{' not in vs:
+                                  merged[ks] = vs
+                      elif isinstance(v, (dict, list)):
+                          collect(v)
+              elif isinstance(obj, list):
+                  for item in obj:
+                      collect(item)
+
+          for root, _, files in os.walk('/tmp/zh-sources'):
+              for f in files:
+                  fl = f.lower()
+                  if fl.endswith('.json') and any(t in fl or t in root.lower() for t in ['zh', 'cn', 'dict', 'locale', 'i18n']):
+                      p = os.path.join(root, f)
+                      try:
+                          with open(p, 'r', encoding='utf-8') as fp:
+                              data = json.load(fp)
+                          collect(data)
+                      except Exception:
+                          pass
+
+          curated = {
+              "Home": "首页",
+              "Dashboard": "控制台",
+              "Projects": "项目",
+              "Workspaces": "工作区",
+              "Workspace": "工作区",
+              "Conversations": "对话",
+              "Conversation": "对话",
+              "New Chat": "新建对话",
+              "New Conversation": "新建对话",
+              "New Project": "新建项目",
+              "New Workspace": "新建工作区",
+              "Plugins": "插件",
+              "Marketplace": "插件市场",
+              "Extensions": "扩展",
+              "Skills": "技能",
+              "Rules": "规则",
+              "Automations": "自动化",
+              "Schedules": "定时任务",
+              "Settings": "设置",
+              "Preferences": "偏好设置",
+              "Account": "账号",
+              "Profile": "个人资料",
+              "Billing": "账单",
+              "Usage": "用量",
+              "Sign in": "登录",
+              "Sign in with Google": "使用 Google 账号登录",
+              "Sign out": "退出登录",
+              "Log in": "登录",
+              "Log out": "退出登录",
+              "Open web app": "打开网页应用",
+              "Get started": "开始使用",
+              "Download": "下载",
+              "Documentation": "文档",
+              "Docs": "文档",
+              "Help": "帮助",
+              "Feedback": "反馈",
+              "Search": "搜索",
+              "Search conversations": "搜索对话",
+              "Search projects": "搜索项目",
+              "Select Model": "选择模型",
+              "Model": "模型",
+              "Models": "模型",
+              "Send": "发送",
+              "Stop": "停止",
+              "Retry": "重试",
+              "Cancel": "取消",
+              "Confirm": "确认",
+              "Save": "保存",
+              "Delete": "删除",
+              "Rename": "重命名",
+              "Edit": "编辑",
+              "Copy": "复制",
+              "Copied": "已复制",
+              "Share": "分享",
+              "Export": "导出",
+              "Import": "导入",
+              "Archive": "归档",
+              "Archived": "已归档",
+              "Pin": "置顶",
+              "Unpin": "取消置顶",
+              "Star": "收藏",
+              "Unstar": "取消收藏",
+              "Close": "关闭",
+              "Open": "打开",
+              "Continue": "继续",
+              "Proceed": "继续执行",
+              "Approve": "批准",
+              "Reject": "拒绝",
+              "Allow": "允许",
+              "Deny": "拒绝",
+              "Refresh": "刷新",
+              "Reload": "重新加载",
+              "Loading...": "加载中...",
+              "Thinking...": "思考中...",
+              "Running...": "运行中...",
+              "Completed": "已完成",
+              "Failed": "失败",
+              "Pending": "等待中",
+              "In Progress": "进行中",
+              "History": "历史记录",
+              "Recent": "最近",
+              "All": "全部",
+              "Active": "活跃",
+              "Theme": "主题",
+              "Light": "浅色",
+              "Dark": "深色",
+              "System": "跟随系统",
+              "Language": "语言",
+              "General": "通用",
+              "Appearance": "外观",
+              "Privacy": "隐私",
+              "Security": "安全",
+              "Notifications": "通知",
+              "Keyboard Shortcuts": "快捷键",
+              "Terminal": "终端",
+              "Browser": "浏览器",
+              "Files": "文件",
+              "Artifacts": "产物",
+              "Plan": "计划",
+              "Review": "审查",
+              "Software Engineering": "软件工程",
+              "Knowledge Work": "知识工作",
+              "Ask anything...": "输入任何问题...",
+              "Type a message...": "输入消息..."
+          }
+          merged.update(curated)
+
+          with open('Resources/zh-CN-dict.json', 'w', encoding='utf-8') as out:
+              json.dump(merged, out, ensure_ascii=False, separators=(',', ':'))
+
+          print(f"Merged Chinese localization dictionary entries: {len(merged)}")
+          PYEOF
+
       - name: Generate AppIcon
         run: |
           swift - << 'EOF'
@@ -454,16 +804,16 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
-          rm -rf Payload Antigravity-unsigned.ipa
+          rm -rf Payload Antigravity-zh-unsigned.ipa
           mkdir -p Payload
           cp -R build/Release-iphoneos/Antigravity.app Payload/
           rm -rf Payload/Antigravity.app/_CodeSignature
-          zip -qr Antigravity-unsigned.ipa Payload
-          ls -lh Antigravity-unsigned.ipa
+          zip -qr Antigravity-zh-unsigned.ipa Payload
+          ls -lh Antigravity-zh-unsigned.ipa
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Antigravity-unsigned-ipa
-          path: Antigravity-unsigned.ipa
+          name: Antigravity-zh-unsigned-ipa
+          path: Antigravity-zh-unsigned.ipa
           retention-days: 30
