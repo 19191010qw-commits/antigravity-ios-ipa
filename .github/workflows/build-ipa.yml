@@ -1,4 +1,4 @@
-name: Build Unsigned IPA v1.2.1 (Fast + Chinese + Notifications)
+name: Build Unsigned IPA v1.2.2 (Fast + Full Chinese + Notifications)
 
 on:
   push:
@@ -27,8 +27,8 @@ jobs:
 
           settings:
             base:
-              MARKETING_VERSION: "1.2.1"
-              CURRENT_PROJECT_VERSION: "4"
+              MARKETING_VERSION: "1.2.2"
+              CURRENT_PROJECT_VERSION: "5"
               SWIFT_VERSION: "5.0"
               TARGETED_DEVICE_FAMILY: "1,2"
               SUPPORTS_MACCATALYST: NO
@@ -199,7 +199,7 @@ jobs:
                           WKUserScript(
                               source: injectDict,
                               injectionTime: .atDocumentEnd,
-                              forMainFrameOnly: true
+                              forMainFrameOnly: false
                           )
                       )
                   }
@@ -210,7 +210,7 @@ jobs:
                           WKUserScript(
                               source: patchJS,
                               injectionTime: .atDocumentEnd,
-                              forMainFrameOnly: true
+                              forMainFrameOnly: false
                           )
                       )
                   }
@@ -625,7 +625,15 @@ jobs:
           cat << 'EOF' > Resources/zh-patch.js
           (function () {
             if (window.__ANTIGRAVITY_ZH_PATCH_INSTALLED__) return;
-            if (location.hostname && location.hostname.indexOf('antigravity') === -1) return;
+            var host = (location && location.hostname || '').toLowerCase();
+            if (
+              host === 'accounts.google.com' ||
+              host === 'apis.google.com' ||
+              host === 'ogs.google.com' ||
+              host.indexOf('clients') === 0
+            ) {
+              return;
+            }
             window.__ANTIGRAVITY_ZH_PATCH_INSTALLED__ = true;
 
             var rawDict = window.__ANTIGRAVITY_ZH_DICT__;
@@ -659,6 +667,8 @@ jobs:
               var trimmed = text.trim();
               if (!trimmed || trimmed.length > 180) return null;
               if (hasOwn.call(rawDict, trimmed)) return rawDict[trimmed];
+              var lower = trimmed.toLowerCase();
+              if (hasOwn.call(rawDict, lower)) return rawDict[lower];
               return null;
             }
 
@@ -701,6 +711,7 @@ jobs:
               if (root.nodeType === 1) {
                 if (isSkippedElement(root)) return;
                 translateAttributes(root);
+                if (root.shadowRoot) walk(root.shadowRoot);
               }
               var walker = document.createTreeWalker(
                 root,
@@ -713,6 +724,7 @@ jobs:
                   translateTextNode(node);
                 } else if (node.nodeType === 1) {
                   translateAttributes(node);
+                  if (node.shadowRoot) walk(node.shadowRoot);
                 }
               }
             }
@@ -745,9 +757,13 @@ jobs:
 
               var observer = new MutationObserver(function (mutations) {
                 for (var i = 0; i < mutations.length; i++) {
-                  var added = mutations[i].addedNodes;
-                  for (var j = 0; j < added.length; j++) {
-                    schedule(added[j]);
+                  var m = mutations[i];
+                  if (m.type === 'characterData') {
+                    schedule(m.target);
+                  } else if (m.type === 'childList') {
+                    for (var j = 0; j < m.addedNodes.length; j++) {
+                      schedule(m.addedNodes[j]);
+                    }
                   }
                 }
               });
@@ -755,12 +771,13 @@ jobs:
               if (document.body) {
                 observer.observe(document.body, {
                   childList: true,
-                  subtree: true
+                  subtree: true,
+                  characterData: true
                 });
               }
             }
 
-            setTimeout(start, 200);
+            setTimeout(start, 250);
           })();
           EOF
 
@@ -1040,10 +1057,16 @@ jobs:
           }
           merged.update(curated)
 
-          with open('Resources/zh-CN-dict.json', 'w', encoding='utf-8') as out:
-              json.dump(merged, out, ensure_ascii=False, separators=(',', ':'))
+          final_dict = dict(merged)
+          for k, v in merged.items():
+              kl = k.lower()
+              if kl not in final_dict:
+                  final_dict[kl] = v
 
-          print(f"Merged Chinese localization dictionary entries: {len(merged)}")
+          with open('Resources/zh-CN-dict.json', 'w', encoding='utf-8') as out:
+              json.dump(final_dict, out, ensure_ascii=False, separators=(',', ':'))
+
+          print(f"Merged Chinese localization dictionary entries: {len(merged)} (indexed: {len(final_dict)})")
           PYEOF
 
       - name: Generate AppIcon
@@ -1118,16 +1141,16 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
-          rm -rf Payload Antigravity-v1.2.1-unsigned.ipa
+          rm -rf Payload Antigravity-v1.2.2-unsigned.ipa
           mkdir -p Payload
           cp -R build/Release-iphoneos/Antigravity.app Payload/
           rm -rf Payload/Antigravity.app/_CodeSignature
-          zip -qr Antigravity-v1.2.1-unsigned.ipa Payload
-          ls -lh Antigravity-v1.2.1-unsigned.ipa
+          zip -qr Antigravity-v1.2.2-unsigned.ipa Payload
+          ls -lh Antigravity-v1.2.2-unsigned.ipa
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Antigravity-v1.2.1-unsigned-ipa
-          path: Antigravity-v1.2.1-unsigned.ipa
+          name: Antigravity-v1.2.2-unsigned-ipa
+          path: Antigravity-v1.2.2-unsigned.ipa
           retention-days: 30
