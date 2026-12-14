@@ -1,4 +1,4 @@
-name: Build Unsigned IPA (Chinese + Notifications)
+name: Build Unsigned IPA v1.2.1 (Fast + Chinese + Notifications)
 
 on:
   push:
@@ -27,8 +27,8 @@ jobs:
 
           settings:
             base:
-              MARKETING_VERSION: "1.2.0"
-              CURRENT_PROJECT_VERSION: "3"
+              MARKETING_VERSION: "1.2.1"
+              CURRENT_PROJECT_VERSION: "4"
               SWIFT_VERSION: "5.0"
               TARGETED_DEVICE_FAMILY: "1,2"
               SUPPORTS_MACCATALYST: NO
@@ -187,7 +187,7 @@ jobs:
                           WKUserScript(
                               source: bridgeJS,
                               injectionTime: .atDocumentStart,
-                              forMainFrameOnly: false
+                              forMainFrameOnly: true
                           )
                       )
                   }
@@ -198,8 +198,8 @@ jobs:
                       scripts.append(
                           WKUserScript(
                               source: injectDict,
-                              injectionTime: .atDocumentStart,
-                              forMainFrameOnly: false
+                              injectionTime: .atDocumentEnd,
+                              forMainFrameOnly: true
                           )
                       )
                   }
@@ -210,7 +210,7 @@ jobs:
                           WKUserScript(
                               source: patchJS,
                               injectionTime: .atDocumentEnd,
-                              forMainFrameOnly: false
+                              forMainFrameOnly: true
                           )
                       )
                   }
@@ -244,7 +244,7 @@ jobs:
                   webView.uiDelegate = self
                   webView.allowsBackForwardNavigationGestures = true
                   webView.scrollView.bounces = true
-                  webView.isOpaque = false
+                  webView.isOpaque = true
                   webView.backgroundColor = .systemBackground
                   webView.scrollView.backgroundColor = .systemBackground
 
@@ -367,7 +367,6 @@ jobs:
               private func loadHomePage() {
                   var request = URLRequest(url: targetURL)
                   request.cachePolicy = .useProtocolCachePolicy
-                  request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
                   webView.load(request)
               }
 
@@ -626,33 +625,21 @@ jobs:
           cat << 'EOF' > Resources/zh-patch.js
           (function () {
             if (window.__ANTIGRAVITY_ZH_PATCH_INSTALLED__) return;
+            if (location.hostname && location.hostname.indexOf('antigravity') === -1) return;
             window.__ANTIGRAVITY_ZH_PATCH_INSTALLED__ = true;
 
-            var rawDict = window.__ANTIGRAVITY_ZH_DICT__ || {};
-            var exactMap = new Map();
-            var lowerMap = new Map();
+            var rawDict = window.__ANTIGRAVITY_ZH_DICT__;
+            if (!rawDict) return;
 
-            for (var k in rawDict) {
-              if (!Object.prototype.hasOwnProperty.call(rawDict, k)) continue;
-              var val = rawDict[k];
-              if (typeof val !== 'string' || !val) continue;
-              var trimmed = k.trim();
-              if (!trimmed) continue;
-              exactMap.set(trimmed, val);
-              var lower = trimmed.toLowerCase();
-              if (!lowerMap.has(lower)) {
-                lowerMap.set(lower, val);
-              }
-            }
-
-            var SKIP_TAGS = new Set([
-              'SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'CANVAS', 'MATH'
-            ]);
+            var hasOwn = Object.prototype.hasOwnProperty;
+            var SKIP_TAGS = {
+              SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, CODE: 1, PRE: 1, TEXTAREA: 1, SVG: 1, CANVAS: 1, MATH: 1
+            };
 
             function isSkippedElement(el) {
               var cur = el;
               while (cur && cur.nodeType === 1) {
-                if (SKIP_TAGS.has(cur.tagName)) return true;
+                if (SKIP_TAGS[cur.tagName]) return true;
                 if (cur.isContentEditable) return true;
                 var cls = cur.className;
                 if (typeof cls === 'string' && (
@@ -671,11 +658,8 @@ jobs:
               if (!text) return null;
               var trimmed = text.trim();
               if (!trimmed || trimmed.length > 180) return null;
-              if (/^[\d\s\W_]+$/.test(trimmed)) return null;
-              var hit = exactMap.get(trimmed);
-              if (hit) return hit;
-              hit = lowerMap.get(trimmed.toLowerCase());
-              return hit || null;
+              if (hasOwn.call(rawDict, trimmed)) return rawDict[trimmed];
+              return null;
             }
 
             function translateTextNode(node) {
@@ -734,53 +718,49 @@ jobs:
             }
 
             var pending = new Set();
-            var scheduled = false;
+            var timer = null;
 
             function flush() {
-              scheduled = false;
+              timer = null;
               var items = Array.from(pending);
               pending.clear();
               for (var i = 0; i < items.length; i++) {
-                walk(items[i]);
+                if (items[i] && items[i].isConnected !== false) {
+                  walk(items[i]);
+                }
               }
             }
 
             function schedule(node) {
               if (!node) return;
               pending.add(node);
-              if (!scheduled) {
-                scheduled = true;
-                requestAnimationFrame(flush);
+              if (!timer) {
+                timer = setTimeout(flush, 150);
               }
             }
 
-            try { document.documentElement.lang = 'zh-CN'; } catch (e) {}
-            if (document.body) walk(document.body);
+            function start() {
+              try { document.documentElement.lang = 'zh-CN'; } catch (e) {}
+              if (document.body) walk(document.body);
 
-            var observer = new MutationObserver(function (mutations) {
-              for (var i = 0; i < mutations.length; i++) {
-                var m = mutations[i];
-                if (m.type === 'characterData') {
-                  schedule(m.target);
-                } else if (m.type === 'attributes') {
-                  translateAttributes(m.target);
-                } else if (m.type === 'childList') {
-                  for (var j = 0; j < m.addedNodes.length; j++) {
-                    schedule(m.addedNodes[j]);
+              var observer = new MutationObserver(function (mutations) {
+                for (var i = 0; i < mutations.length; i++) {
+                  var added = mutations[i].addedNodes;
+                  for (var j = 0; j < added.length; j++) {
+                    schedule(added[j]);
                   }
                 }
-              }
-            });
-
-            if (document.documentElement) {
-              observer.observe(document.documentElement, {
-                childList: true,
-                subtree: true,
-                characterData: true,
-                attributes: true,
-                attributeFilter: ['placeholder', 'title', 'aria-label']
               });
+
+              if (document.body) {
+                observer.observe(document.body, {
+                  childList: true,
+                  subtree: true
+                });
+              }
             }
+
+            setTimeout(start, 200);
           })();
           EOF
 
@@ -1022,6 +1002,10 @@ jobs:
               "Refresh": "刷新",
               "Reload": "重新加载",
               "Loading...": "加载中...",
+              "Connecting to instance...": "正在连接实例...",
+              "Reconnecting...": "正在重新连接...",
+              "Connected": "已连接",
+              "Disconnected": "已断开连接",
               "Thinking...": "思考中...",
               "Running...": "运行中...",
               "Completed": "已完成",
@@ -1134,16 +1118,16 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
-          rm -rf Payload Antigravity-zh-notify-unsigned.ipa
+          rm -rf Payload Antigravity-v1.2.1-unsigned.ipa
           mkdir -p Payload
           cp -R build/Release-iphoneos/Antigravity.app Payload/
           rm -rf Payload/Antigravity.app/_CodeSignature
-          zip -qr Antigravity-zh-notify-unsigned.ipa Payload
-          ls -lh Antigravity-zh-notify-unsigned.ipa
+          zip -qr Antigravity-v1.2.1-unsigned.ipa Payload
+          ls -lh Antigravity-v1.2.1-unsigned.ipa
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Antigravity-zh-notify-unsigned-ipa
-          path: Antigravity-zh-notify-unsigned.ipa
+          name: Antigravity-v1.2.1-unsigned-ipa
+          path: Antigravity-v1.2.1-unsigned.ipa
           retention-days: 30
