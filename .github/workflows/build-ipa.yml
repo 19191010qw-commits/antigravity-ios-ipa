@@ -1,4 +1,4 @@
-name: Build Unsigned IPA (Chinese + Bilingual Translator)
+name: Build Unsigned IPA (Chinese + Notifications)
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
     runs-on: macos-latest
 
     steps:
-      - name: Generate iOS project files with Chinese patch and bilingual engine
+      - name: Generate iOS project files with Chinese patch and Notification bridge
         run: |
           mkdir -p Sources Resources/Assets.xcassets/AppIcon.appiconset
 
@@ -63,13 +63,21 @@ jobs:
 
           cat << 'EOF' > Sources/AppDelegate.swift
           import UIKit
+          import UserNotifications
+
+          extension Notification.Name {
+              static let antigravityNotificationClicked = Notification.Name("antigravityNotificationClicked")
+          }
 
           @main
-          class AppDelegate: UIResponder, UIApplicationDelegate {
+          class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
               func application(
                   _ application: UIApplication,
                   didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
               ) -> Bool {
+                  let center = UNUserNotificationCenter.current()
+                  center.delegate = self
+                  center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
                   return true
               }
 
@@ -79,6 +87,29 @@ jobs:
                   options: UIScene.ConnectionOptions
               ) -> UISceneConfiguration {
                   return UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+              }
+
+              func userNotificationCenter(
+                  _ center: UNUserNotificationCenter,
+                  willPresent notification: UNNotification,
+                  withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+              ) {
+                  completionHandler([.banner, .list, .sound, .badge])
+              }
+
+              func userNotificationCenter(
+                  _ center: UNUserNotificationCenter,
+                  didReceive response: UNNotificationResponse,
+                  withCompletionHandler completionHandler: @escaping () -> Void
+              ) {
+                  if let notificationId = response.notification.request.content.userInfo["notificationId"] as? String {
+                      NotificationCenter.default.post(
+                          name: .antigravityNotificationClicked,
+                          object: nil,
+                          userInfo: ["notificationId": notificationId]
+                      )
+                  }
+                  completionHandler()
               }
           }
           EOF
@@ -105,13 +136,16 @@ jobs:
 
           cat << 'EOF' > Sources/WebViewController.swift
           import UIKit
+          import UserNotifications
           import WebKit
 
           private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
               weak var delegate: WKScriptMessageHandler?
-              init(delegate: WKScriptMessageHandler) {
+
+              init(_ delegate: WKScriptMessageHandler) {
                   self.delegate = delegate
               }
+
               func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
                   delegate?.userContentController(userContentController, didReceive: message)
               }
@@ -119,62 +153,66 @@ jobs:
 
           final class WebViewController: UIViewController {
               private let targetURL = URL(string: "https://antigravity.google.com/")!
-              private let configDefaultsKey = "antigravity_bilingual_config_v1"
+              private let notificationHandlerName = "antigravityNotification"
 
               private var webView: WKWebView!
               private let progressView = UIProgressView(progressViewStyle: .bar)
               private let refreshControl = UIRefreshControl()
               private var progressObservation: NSKeyValueObservation?
+              private var notificationClickObserver: NSObjectProtocol?
 
               override func viewDidLoad() {
                   super.viewDidLoad()
                   view.backgroundColor = .systemBackground
                   setupWebView()
                   setupProgressView()
+                  observeNotificationClicks()
                   loadHomePage()
               }
 
               deinit {
                   progressObservation?.invalidate()
-                  webView?.configuration.userContentController.removeScriptMessageHandler(forName: "translator")
+                  if let observer = notificationClickObserver {
+                      NotificationCenter.default.removeObserver(observer)
+                  }
+                  webView?.configuration.userContentController.removeScriptMessageHandler(forName: notificationHandlerName)
               }
 
               private func makeUserScripts() -> [WKUserScript] {
                   var scripts: [WKUserScript] = []
 
-                  if let dictURL = Bundle.main.url(forResource: "zh-CN-dict", withExtension: "json"),
-                     let dictJSON = try? String(contentsOf: dictURL, encoding: .utf8) {
-                      scripts.append(WKUserScript(
-                          source: "window.__ANTIGRAVITY_ZH_DICT__ = \(dictJSON);",
-                          injectionTime: .atDocumentStart,
-                          forMainFrameOnly: false
-                      ))
+                  if let bridgeURL = Bundle.main.url(forResource: "notification-bridge", withExtension: "js"),
+                     let bridgeJS = try? String(contentsOf: bridgeURL, encoding: .utf8) {
+                      scripts.append(
+                          WKUserScript(
+                              source: bridgeJS,
+                              injectionTime: .atDocumentStart,
+                              forMainFrameOnly: false
+                          )
+                      )
                   }
 
-                  if let savedConfig = UserDefaults.standard.string(forKey: configDefaultsKey) {
-                      scripts.append(WKUserScript(
-                          source: "window.__ANTIGRAVITY_TR_CONFIG__ = \(savedConfig);",
-                          injectionTime: .atDocumentStart,
-                          forMainFrameOnly: true
-                      ))
+                  if let dictURL = Bundle.main.url(forResource: "zh-CN-dict", withExtension: "json"),
+                     let dictJSON = try? String(contentsOf: dictURL, encoding: .utf8) {
+                      let injectDict = "window.__ANTIGRAVITY_ZH_DICT__ = \(dictJSON);"
+                      scripts.append(
+                          WKUserScript(
+                              source: injectDict,
+                              injectionTime: .atDocumentStart,
+                              forMainFrameOnly: false
+                          )
+                      )
                   }
 
                   if let patchURL = Bundle.main.url(forResource: "zh-patch", withExtension: "js"),
                      let patchJS = try? String(contentsOf: patchURL, encoding: .utf8) {
-                      scripts.append(WKUserScript(
-                          source: patchJS,
-                          injectionTime: .atDocumentEnd,
-                          forMainFrameOnly: false
-                      ))
-                  }
-
-                  if let bilingualURL = Bundle.main.url(forResource: "bilingual-translator", withExtension: "js"),
-                     let bilingualJS = try? String(contentsOf: bilingualURL, encoding: .utf8) {
-                      scripts.append(WKUserScript(
-                          source: bilingualJS,
-                          injectionTime: .atDocumentEnd,
-                          forMainFrameOnly: true
-                      ))
+                      scripts.append(
+                          WKUserScript(
+                              source: patchJS,
+                              injectionTime: .atDocumentEnd,
+                              forMainFrameOnly: false
+                          )
+                      )
                   }
 
                   return scripts
@@ -190,7 +228,7 @@ jobs:
                   config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
 
                   let userContentController = WKUserContentController()
-                  userContentController.add(WeakScriptMessageHandler(delegate: self), name: "translator")
+                  userContentController.add(WeakScriptMessageHandler(self), name: notificationHandlerName)
                   for script in makeUserScripts() {
                       userContentController.addUserScript(script)
                   }
@@ -242,6 +280,90 @@ jobs:
                   ])
               }
 
+              private func observeNotificationClicks() {
+                  notificationClickObserver = NotificationCenter.default.addObserver(
+                      forName: .antigravityNotificationClicked,
+                      object: nil,
+                      queue: .main
+                  ) { [weak self] note in
+                      guard let self,
+                            let notificationId = note.userInfo?["notificationId"] as? String else { return }
+                      let escaped = notificationId
+                          .replacingOccurrences(of: "\\", with: "\\\\")
+                          .replacingOccurrences(of: "'", with: "\\'")
+                      self.webView?.evaluateJavaScript(
+                          "window.__ANTIGRAVITY_ON_NOTIFICATION_CLICK__ && window.__ANTIGRAVITY_ON_NOTIFICATION_CLICK__('\(escaped)');"
+                      )
+                  }
+              }
+
+              private func syncNotificationPermission(requestId: String? = nil) {
+                  UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+                      let status: String
+                      switch settings.authorizationStatus {
+                      case .authorized, .provisional, .ephemeral:
+                          status = "granted"
+                      case .denied:
+                          status = "denied"
+                      case .notDetermined:
+                          status = "default"
+                      @unknown default:
+                          status = "default"
+                      }
+                      self?.notifyWebPermission(status: status, requestId: requestId)
+                  }
+              }
+
+              private func requestNotificationPermission(requestId: String?) {
+                  UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
+                      self?.notifyWebPermission(status: granted ? "granted" : "denied", requestId: requestId)
+                  }
+              }
+
+              private func notifyWebPermission(status: String, requestId: String?) {
+                  DispatchQueue.main.async { [weak self] in
+                      let reqArg: String
+                      if let requestId {
+                          let escaped = requestId.replacingOccurrences(of: "'", with: "\\'")
+                          reqArg = "'\(escaped)'"
+                      } else {
+                          reqArg = "null"
+                      }
+                      self?.webView?.evaluateJavaScript(
+                          "window.__ANTIGRAVITY_SET_NOTIFICATION_PERMISSION__ && window.__ANTIGRAVITY_SET_NOTIFICATION_PERMISSION__('\(status)', \(reqArg));"
+                      )
+                  }
+              }
+
+              private func scheduleNativeNotification(id: String, title: String, body: String, tag: String, silent: Bool) {
+                  let center = UNUserNotificationCenter.current()
+                  center.getNotificationSettings { [weak self] settings in
+                      let deliver = {
+                          let content = UNMutableNotificationContent()
+                          content.title = title.isEmpty ? "Antigravity" : title
+                          content.body = body
+                          content.sound = silent ? nil : .default
+                          content.threadIdentifier = tag.isEmpty ? "antigravity-web" : tag
+                          content.userInfo = ["notificationId": id]
+
+                          let identifier = tag.isEmpty ? id : "tag_\(tag)"
+                          let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+                          center.add(request, withCompletionHandler: nil)
+                      }
+
+                      if settings.authorizationStatus == .notDetermined {
+                          center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+                              self?.notifyWebPermission(status: granted ? "granted" : "denied", requestId: nil)
+                              if granted { deliver() }
+                          }
+                      } else if settings.authorizationStatus == .authorized ||
+                                settings.authorizationStatus == .provisional ||
+                                settings.authorizationStatus == .ephemeral {
+                          deliver()
+                      }
+                  }
+              }
+
               private func loadHomePage() {
                   var request = URLRequest(url: targetURL)
                   request.cachePolicy = .useProtocolCachePolicy
@@ -265,204 +387,35 @@ jobs:
                   alert.addAction(UIAlertAction(title: "取消", style: .cancel))
                   present(alert, animated: true)
               }
-
-              private func sendCallbackToJS(requestId: String, translations: [String]?, error: String?) {
-                  var payload: [String: Any] = ["id": requestId]
-                  if let translations { payload["translations"] = translations }
-                  if let error { payload["error"] = error }
-
-                  guard let data = try? JSONSerialization.data(withJSONObject: payload),
-                        let jsonStr = String(data: data, encoding: .utf8) else { return }
-
-                  DispatchQueue.main.async { [weak self] in
-                      self?.webView.evaluateJavaScript("window.__ANTIGRAVITY_TR_CALLBACK__ && window.__ANTIGRAVITY_TR_CALLBACK__(\(jsonStr));", completionHandler: nil)
-                  }
-              }
-
-              private func translateViaGoogle(texts: [String], completion: @escaping ([String]?, String?) -> Void) {
-                  let delimiter = "\n§§§\n"
-                  let joined = texts.joined(separator: delimiter)
-
-                  var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
-                  components.queryItems = [
-                      URLQueryItem(name: "client", value: "gtx"),
-                      URLQueryItem(name: "sl", value: "auto"),
-                      URLQueryItem(name: "tl", value: "zh-CN"),
-                      URLQueryItem(name: "dt", value: "t"),
-                      URLQueryItem(name: "q", value: joined)
-                  ]
-
-                  guard let url = components.url else {
-                      completion(nil, "Invalid Google Translate URL")
-                      return
-                  }
-
-                  var req = URLRequest(url: url, timeoutInterval: 15)
-                  req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-
-                  URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
-                      if let err {
-                          completion(nil, err.localizedDescription)
-                          return
-                      }
-                      guard let data,
-                            let root = try? JSONSerialization.jsonObject(with: data) as? [Any],
-                            let sentences = root.first as? [Any] else {
-                          completion(nil, "Failed to parse Google Translate response")
-                          return
-                      }
-
-                      var full = ""
-                      for item in sentences {
-                          if let pair = item as? [Any], let translated = pair.first as? String {
-                              full += translated
-                          }
-                      }
-
-                      let parts = full.components(separatedBy: "§§§").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                      if parts.count == texts.count {
-                          completion(parts, nil)
-                      } else if texts.count > 1 {
-                          self?.translateViaGoogleIndividually(texts: texts, completion: completion)
-                      } else {
-                          completion([full.trimmingCharacters(in: .whitespacesAndNewlines)], nil)
-                      }
-                  }.resume()
-              }
-
-              private func translateViaGoogleIndividually(texts: [String], completion: @escaping ([String]?, String?) -> Void) {
-                  let group = DispatchGroup()
-                  var results = Array(repeating: "", count: texts.count)
-                  let lock = NSLock()
-
-                  for (idx, text) in texts.enumerated() {
-                      group.enter()
-                      translateViaGoogle(texts: [text]) { translated, _ in
-                          lock.lock()
-                          results[idx] = translated?.first ?? text
-                          lock.unlock()
-                          group.leave()
-                      }
-                  }
-
-                  group.notify(queue: .global()) {
-                      completion(results, nil)
-                  }
-              }
-
-              private func translateViaOpenAI(
-                  texts: [String],
-                  apiUrl: String,
-                  apiKey: String,
-                  model: String,
-                  completion: @escaping ([String]?, String?) -> Void
-              ) {
-                  let trimmedUrl = apiUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                  let endpoint = trimmedUrl.isEmpty ? "https://api.openai.com/v1/chat/completions" : trimmedUrl
-                  guard let url = URL(string: endpoint) else {
-                      completion(nil, "无效的 API 地址")
-                      return
-                  }
-
-                  guard let inputData = try? JSONSerialization.data(withJSONObject: texts),
-                        let inputJSON = String(data: inputData, encoding: .utf8) else {
-                      completion(nil, "文本编码失败")
-                      return
-                  }
-
-                  let body: [String: Any] = [
-                      "model": model.isEmpty ? "gpt-4o-mini" : model,
-                      "temperature": 0.2,
-                      "messages": [
-                          [
-                              "role": "system",
-                              "content": "You are a concise, accurate Simplified Chinese translator. Translate each string in the input JSON array into natural Simplified Chinese. Return ONLY a valid JSON array of strings with the exact same length and order. Do not wrap in markdown code fences."
-                          ],
-                          [
-                              "role": "user",
-                              "content": inputJSON
-                          ]
-                      ]
-                  ]
-
-                  var req = URLRequest(url: url, timeoutInterval: 30)
-                  req.httpMethod = "POST"
-                  req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                  if !apiKey.isEmpty {
-                      req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-                  }
-                  req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-
-                  URLSession.shared.dataTask(with: req) { data, response, err in
-                      if let err {
-                          completion(nil, err.localizedDescription)
-                          return
-                      }
-                      if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-                          let errText = data.flatMap { String(data: $0, encoding: .utf8) } ?? "HTTP \(http.statusCode)"
-                          completion(nil, "API 错误 (\(http.statusCode)): \(errText.prefix(120))")
-                          return
-                      }
-                      guard let data,
-                            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                            let choices = root["choices"] as? [[String: Any]],
-                            let message = choices.first?["message"] as? [String: Any],
-                            var content = message["content"] as? String else {
-                          completion(nil, "无法解析 AI 返回结果")
-                          return
-                      }
-
-                      content = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                      if content.hasPrefix("```") {
-                          if let firstNewline = content.firstIndex(of: "\n") {
-                              content = String(content[content.index(after: firstNewline)...])
-                          }
-                          if content.hasSuffix("```") {
-                              content = String(content.dropLast(3))
-                          }
-                          content = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                      }
-
-                      if let arrData = content.data(using: .utf8),
-                         let arr = try? JSONSerialization.jsonObject(with: arrData) as? [String],
-                         arr.count == texts.count {
-                          completion(arr, nil)
-                      } else {
-                          completion(nil, "AI 返回数组长度不匹配")
-                      }
-                  }.resume()
-              }
           }
 
           extension WebViewController: WKScriptMessageHandler {
               func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-                  guard message.name == "translator",
-                        let body = message.body as? [String: Any],
-                        let action = body["action"] as? String else { return }
+                  guard message.name == notificationHandlerName,
+                        let payload = message.body as? [String: Any],
+                        let type = payload["type"] as? String else { return }
 
-                  if action == "saveConfig", let configObj = body["config"],
-                     let data = try? JSONSerialization.data(withJSONObject: configObj),
-                     let jsonStr = String(data: data, encoding: .utf8) {
-                      UserDefaults.standard.set(jsonStr, forKey: configDefaultsKey)
-                      return
-                  }
-
-                  if action == "translate",
-                     let requestId = body["id"] as? String,
-                     let texts = body["texts"] as? [String], !texts.isEmpty {
-                      let engine = (body["engine"] as? String) ?? "google"
-                      if engine == "openai" {
-                          let apiUrl = (body["apiUrl"] as? String) ?? ""
-                          let apiKey = (body["apiKey"] as? String) ?? ""
-                          let model = (body["model"] as? String) ?? ""
-                          translateViaOpenAI(texts: texts, apiUrl: apiUrl, apiKey: apiKey, model: model) { [weak self] res, err in
-                              self?.sendCallbackToJS(requestId: requestId, translations: res, error: err)
-                          }
-                      } else {
-                          translateViaGoogle(texts: texts) { [weak self] res, err in
-                              self?.sendCallbackToJS(requestId: requestId, translations: res, error: err)
-                          }
+                  switch type {
+                  case "syncPermission":
+                      syncNotificationPermission()
+                  case "requestPermission":
+                      requestNotificationPermission(requestId: payload["requestId"] as? String)
+                  case "notify":
+                      let id = (payload["id"] as? String) ?? UUID().uuidString
+                      let title = (payload["title"] as? String) ?? "Antigravity"
+                      let body = (payload["body"] as? String) ?? ""
+                      let tag = (payload["tag"] as? String) ?? ""
+                      let silent = (payload["silent"] as? Bool) ?? false
+                      scheduleNativeNotification(id: id, title: title, body: body, tag: tag, silent: silent)
+                  case "close":
+                      let id = (payload["id"] as? String) ?? ""
+                      let tag = (payload["tag"] as? String) ?? ""
+                      let identifier = tag.isEmpty ? id : "tag_\(tag)"
+                      if !identifier.isEmpty {
+                          UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
                       }
+                  default:
+                      break
                   }
               }
           }
@@ -470,6 +423,7 @@ jobs:
           extension WebViewController: WKNavigationDelegate {
               func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
                   refreshControl.endRefreshing()
+                  syncNotificationPermission()
               }
               func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
                   refreshControl.endRefreshing()
@@ -518,6 +472,157 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > Resources/notification-bridge.js
+          (function () {
+            if (window.__ANTIGRAVITY_NOTIFY_BRIDGE_INSTALLED__) return;
+            window.__ANTIGRAVITY_NOTIFY_BRIDGE_INSTALLED__ = true;
+
+            var nativeHandler = function () {
+              return window.webkit &&
+                window.webkit.messageHandlers &&
+                window.webkit.messageHandlers.antigravityNotification;
+            };
+
+            var instances = new Map();
+            var pendingPermResolvers = new Map();
+            var seq = 0;
+            var currentPermission = 'default';
+
+            window.__ANTIGRAVITY_SET_NOTIFICATION_PERMISSION__ = function (status, requestId) {
+              if (status === 'granted' || status === 'denied' || status === 'default') {
+                currentPermission = status;
+              }
+              if (requestId && pendingPermResolvers.has(requestId)) {
+                var resolve = pendingPermResolvers.get(requestId);
+                pendingPermResolvers.delete(requestId);
+                resolve(currentPermission);
+              }
+            };
+
+            window.__ANTIGRAVITY_ON_NOTIFICATION_CLICK__ = function (id) {
+              var inst = instances.get(id);
+              if (!inst) return;
+              try {
+                if (typeof inst.onclick === 'function') inst.onclick(new Event('click'));
+                inst.dispatchEvent(new Event('click'));
+              } catch (e) {}
+            };
+
+            function postToNative(payload) {
+              var h = nativeHandler();
+              if (h) {
+                h.postMessage(payload);
+                return true;
+              }
+              return false;
+            }
+
+            function NativeNotification(title, options) {
+              options = options || {};
+              var id = 'ag_notif_' + (++seq) + '_' + Date.now();
+              this._id = id;
+              this.title = String(title || 'Antigravity');
+              this.body = options.body != null ? String(options.body) : '';
+              this.tag = options.tag != null ? String(options.tag) : '';
+              this.icon = options.icon != null ? String(options.icon) : '';
+              this.silent = Boolean(options.silent);
+              this.data = options.data !== undefined ? options.data : null;
+              this.dir = options.dir || 'auto';
+              this.lang = options.lang || 'zh-CN';
+              this.onclick = null;
+              this.onshow = null;
+              this.onerror = null;
+              this.onclose = null;
+              this._listeners = {};
+
+              instances.set(id, this);
+
+              postToNative({
+                type: 'notify',
+                id: id,
+                title: this.title,
+                body: this.body,
+                tag: this.tag,
+                silent: this.silent,
+                icon: this.icon
+              });
+
+              var self = this;
+              setTimeout(function () {
+                try {
+                  if (typeof self.onshow === 'function') self.onshow(new Event('show'));
+                  self.dispatchEvent(new Event('show'));
+                } catch (e) {}
+              }, 0);
+            }
+
+            NativeNotification.prototype.addEventListener = function (type, cb) {
+              if (!this._listeners[type]) this._listeners[type] = [];
+              this._listeners[type].push(cb);
+            };
+
+            NativeNotification.prototype.removeEventListener = function (type, cb) {
+              if (!this._listeners[type]) return;
+              this._listeners[type] = this._listeners[type].filter(function (fn) { return fn !== cb; });
+            };
+
+            NativeNotification.prototype.dispatchEvent = function (event) {
+              var list = this._listeners[event.type] || [];
+              for (var i = 0; i < list.length; i++) {
+                try { list[i].call(this, event); } catch (e) {}
+              }
+              return true;
+            };
+
+            NativeNotification.prototype.close = function () {
+              instances.delete(this._id);
+              postToNative({ type: 'close', id: this._id, tag: this.tag });
+              try {
+                if (typeof this.onclose === 'function') this.onclose(new Event('close'));
+                this.dispatchEvent(new Event('close'));
+              } catch (e) {}
+            };
+
+            Object.defineProperty(NativeNotification, 'permission', {
+              get: function () { return currentPermission; },
+              configurable: true
+            });
+
+            NativeNotification.requestPermission = function (callback) {
+              var requestId = 'perm_' + (++seq) + '_' + Date.now();
+              var p = new Promise(function (resolve) {
+                pendingPermResolvers.set(requestId, resolve);
+                if (!postToNative({ type: 'requestPermission', requestId: requestId })) {
+                  pendingPermResolvers.delete(requestId);
+                  resolve(currentPermission);
+                }
+              });
+              if (typeof callback === 'function') p.then(callback);
+              return p;
+            };
+
+            try {
+              Object.defineProperty(window, 'Notification', {
+                value: NativeNotification,
+                writable: true,
+                configurable: true
+              });
+            } catch (e) {
+              window.Notification = NativeNotification;
+            }
+
+            if (typeof ServiceWorkerRegistration !== 'undefined' && ServiceWorkerRegistration.prototype) {
+              ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+                return Promise.resolve().then(function () {
+                  new NativeNotification(title, options);
+                });
+              };
+            }
+
+            postToNative({ type: 'syncPermission' });
+          })();
+          EOF
+
           cat << 'EOF' > Resources/zh-patch.js
           (function () {
             if (window.__ANTIGRAVITY_ZH_PATCH_INSTALLED__) return;
@@ -535,19 +640,28 @@ jobs:
               if (!trimmed) continue;
               exactMap.set(trimmed, val);
               var lower = trimmed.toLowerCase();
-              if (!lowerMap.has(lower)) lowerMap.set(lower, val);
+              if (!lowerMap.has(lower)) {
+                lowerMap.set(lower, val);
+              }
             }
 
-            var SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'CANVAS', 'MATH']);
+            var SKIP_TAGS = new Set([
+              'SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'CANVAS', 'MATH'
+            ]);
 
             function isSkippedElement(el) {
               var cur = el;
               while (cur && cur.nodeType === 1) {
-                if (cur.id === 'ag-tr-root' || cur.id === 'ag-tr-panel') return true;
                 if (SKIP_TAGS.has(cur.tagName)) return true;
                 if (cur.isContentEditable) return true;
                 var cls = cur.className;
-                if (typeof cls === 'string' && (cls.indexOf('monaco-editor') !== -1 || cls.indexOf('cm-editor') !== -1 || cls.indexOf('ag-tr-inline') !== -1)) return true;
+                if (typeof cls === 'string' && (
+                  cls.indexOf('monaco-editor') !== -1 ||
+                  cls.indexOf('cm-editor') !== -1 ||
+                  cls.indexOf('CodeMirror') !== -1
+                )) {
+                  return true;
+                }
                 cur = cur.parentElement;
               }
               return false;
@@ -556,17 +670,27 @@ jobs:
             function lookup(text) {
               if (!text) return null;
               var trimmed = text.trim();
-              if (!trimmed || trimmed.length > 180 || /^[\d\s\W_]+$/.test(trimmed)) return null;
-              return exactMap.get(trimmed) || lowerMap.get(trimmed.toLowerCase()) || null;
+              if (!trimmed || trimmed.length > 180) return null;
+              if (/^[\d\s\W_]+$/.test(trimmed)) return null;
+              var hit = exactMap.get(trimmed);
+              if (hit) return hit;
+              hit = lowerMap.get(trimmed.toLowerCase());
+              return hit || null;
             }
 
             function translateTextNode(node) {
-              if (!node || !node.parentElement || isSkippedElement(node.parentElement)) return;
+              if (!node || !node.parentElement) return;
+              if (isSkippedElement(node.parentElement)) return;
               var orig = node.nodeValue;
+              if (!orig) return;
               var hit = lookup(orig);
               if (hit) {
-                var next = orig.match(/^\s*/)[0] + hit + orig.match(/\s*$/)[0];
-                if (next !== orig) node.nodeValue = next;
+                var leading = orig.match(/^\s*/)[0];
+                var trailing = orig.match(/\s*$/)[0];
+                var next = leading + hit + trailing;
+                if (next !== orig) {
+                  node.nodeValue = next;
+                }
               }
             }
 
@@ -574,37 +698,60 @@ jobs:
               if (!el || el.nodeType !== 1 || isSkippedElement(el)) return;
               var attrs = ['placeholder', 'title', 'aria-label'];
               for (var i = 0; i < attrs.length; i++) {
-                var a = attrs[i];
-                if (!el.hasAttribute(a)) continue;
-                var v = el.getAttribute(a);
-                var h = lookup(v);
-                if (h && h !== v) el.setAttribute(a, h);
+                var attr = attrs[i];
+                if (!el.hasAttribute(attr)) continue;
+                var val = el.getAttribute(attr);
+                var hit = lookup(val);
+                if (hit && hit !== val) {
+                  el.setAttribute(attr, hit);
+                }
               }
             }
 
             function walk(root) {
               if (!root) return;
-              if (root.nodeType === 3) { translateTextNode(root); return; }
-              if (root.nodeType === 1) { if (isSkippedElement(root)) return; translateAttributes(root); }
-              var walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
-              var n;
-              while ((n = walker.nextNode())) {
-                if (n.nodeType === 3) translateTextNode(n);
-                else if (n.nodeType === 1) translateAttributes(n);
+              if (root.nodeType === 3) {
+                translateTextNode(root);
+                return;
+              }
+              if (root.nodeType === 1) {
+                if (isSkippedElement(root)) return;
+                translateAttributes(root);
+              }
+              var walker = document.createTreeWalker(
+                root,
+                NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+                null
+              );
+              var node;
+              while ((node = walker.nextNode())) {
+                if (node.nodeType === 3) {
+                  translateTextNode(node);
+                } else if (node.nodeType === 1) {
+                  translateAttributes(node);
+                }
               }
             }
 
-            var pending = new Set(), scheduled = false;
+            var pending = new Set();
+            var scheduled = false;
+
             function flush() {
               scheduled = false;
               var items = Array.from(pending);
               pending.clear();
-              for (var i = 0; i < items.length; i++) walk(items[i]);
+              for (var i = 0; i < items.length; i++) {
+                walk(items[i]);
+              }
             }
+
             function schedule(node) {
               if (!node) return;
               pending.add(node);
-              if (!scheduled) { scheduled = true; requestAnimationFrame(flush); }
+              if (!scheduled) {
+                scheduled = true;
+                requestAnimationFrame(flush);
+              }
             }
 
             try { document.documentElement.lang = 'zh-CN'; } catch (e) {}
@@ -613,384 +760,26 @@ jobs:
             var observer = new MutationObserver(function (mutations) {
               for (var i = 0; i < mutations.length; i++) {
                 var m = mutations[i];
-                if (m.type === 'characterData') schedule(m.target);
-                else if (m.type === 'attributes') translateAttributes(m.target);
-                else if (m.type === 'childList') {
-                  for (var j = 0; j < m.addedNodes.length; j++) schedule(m.addedNodes[j]);
+                if (m.type === 'characterData') {
+                  schedule(m.target);
+                } else if (m.type === 'attributes') {
+                  translateAttributes(m.target);
+                } else if (m.type === 'childList') {
+                  for (var j = 0; j < m.addedNodes.length; j++) {
+                    schedule(m.addedNodes[j]);
+                  }
                 }
               }
             });
 
             if (document.documentElement) {
               observer.observe(document.documentElement, {
-                childList: true, subtree: true, characterData: true, attributes: true,
+                childList: true,
+                subtree: true,
+                characterData: true,
+                attributes: true,
                 attributeFilter: ['placeholder', 'title', 'aria-label']
               });
-            }
-          })();
-          EOF
-
-          cat << 'EOF' > Resources/bilingual-translator.js
-          (function () {
-            if (window.__ANTIGRAVITY_BILINGUAL_INSTALLED__) return;
-            window.__ANTIGRAVITY_BILINGUAL_INSTALLED__ = true;
-
-            var defaultConfig = {
-              mode: 'off',
-              engine: 'google',
-              apiUrl: 'https://api.openai.com/v1/chat/completions',
-              apiKey: '',
-              model: 'gpt-4o-mini'
-            };
-
-            var config = Object.assign({}, defaultConfig, window.__ANTIGRAVITY_TR_CONFIG__ || {});
-            var callbacks = new Map();
-            var textCache = new Map();
-            var queue = [];
-            var flushTimer = null;
-            var reqSeq = 0;
-
-            window.__ANTIGRAVITY_TR_CALLBACK__ = function (payload) {
-              if (!payload || !payload.id) return;
-              var cb = callbacks.get(payload.id);
-              if (!cb) return;
-              callbacks.delete(payload.id);
-              cb(payload);
-            };
-
-            function postNative(msg) {
-              try {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.translator) {
-                  window.webkit.messageHandlers.translator.postMessage(msg);
-                }
-              } catch (e) {}
-            }
-
-            function saveConfig() {
-              postNative({ action: 'saveConfig', config: config });
-            }
-
-            function injectStyles() {
-              if (document.getElementById('ag-tr-style')) return;
-              var style = document.createElement('style');
-              style.id = 'ag-tr-style';
-              style.textContent = [
-                '.ag-tr-inline{display:block;margin-top:4px;padding-left:8px;border-left:2px solid rgba(59,130,246,0.55);font-size:0.94em;line-height:1.55;opacity:0.88;}',
-                'body.ag-tr-replace-mode .ag-tr-orig-hidden{display:none!important;}',
-                '#ag-tr-root{position:fixed;right:14px;bottom:84px;z-index:2147483647;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;-webkit-user-select:none;user-select:none;}',
-                '#ag-tr-fab{width:46px;height:46px;border-radius:23px;border:1px solid rgba(255,255,255,0.22);background:rgba(24,29,49,0.82);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#fff;font-size:15px;font-weight:600;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 20px rgba(0,0,0,0.28);cursor:pointer;touch-action:none;}',
-                '#ag-tr-fab.active{background:rgba(37,99,235,0.92);}',
-                '#ag-tr-panel{position:fixed;right:14px;bottom:140px;width:276px;max-width:calc(100vw - 28px);background:rgba(22,25,37,0.95);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);color:#f3f4f6;border:1px solid rgba(255,255,255,0.14);border-radius:16px;padding:14px;box-shadow:0 12px 32px rgba(0,0,0,0.42);display:none;font-size:13px;z-index:2147483647;}',
-                '#ag-tr-panel.open{display:block;}',
-                '.ag-tr-title{font-weight:600;font-size:14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;}',
-                '.ag-tr-row{display:flex;gap:6px;margin-bottom:10px;}',
-                '.ag-tr-btn{flex:1;padding:7px 6px;border-radius:9px;border:1px solid rgba(255,255,255,0.14);background:rgba(255,255,255,0.07);color:#e5e7eb;font-size:12px;text-align:center;cursor:pointer;}',
-                '.ag-tr-btn.active{background:#3b82f6;border-color:#3b82f6;color:#fff;font-weight:600;}',
-                '.ag-tr-label{display:block;font-size:11px;color:#9ca3af;margin:6px 0 3px;}',
-                '.ag-tr-input{width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#fff;font-size:12px;outline:none;}',
-                '.ag-tr-status{font-size:11px;color:#93c5fd;margin-top:6px;min-height:14px;}'
-              ].join('');
-              document.head.appendChild(style);
-            }
-
-            var BLOCK_SELECTOR = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,td,th,figcaption,summary,dt,dd';
-            var SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'SVG', 'CANVAS', 'TEXTAREA', 'INPUT', 'SELECT', 'BUTTON']);
-
-            function isSkipped(el) {
-              var cur = el;
-              while (cur && cur.nodeType === 1) {
-                if (cur.id === 'ag-tr-root' || cur.id === 'ag-tr-panel') return true;
-                if (SKIP_TAGS.has(cur.tagName)) return true;
-                if (cur.isContentEditable) return true;
-                if (cur.classList && (cur.classList.contains('ag-tr-inline') || cur.classList.contains('monaco-editor') || cur.classList.contains('cm-editor'))) return true;
-                cur = cur.parentElement;
-              }
-              return false;
-            }
-
-            function needsTranslation(text) {
-              if (!text) return false;
-              var trimmed = text.trim();
-              if (trimmed.length < 4 || trimmed.length > 1500) return false;
-              var latin = (trimmed.match(/[A-Za-z]/g) || []).length;
-              if (latin < 4) return false;
-              var zh = (trimmed.match(/[\u4e00-\u9fff]/g) || []).length;
-              if (zh > latin) return false;
-              return true;
-            }
-
-            function extractOriginalText(el) {
-              var clone = el.cloneNode(true);
-              var inlines = clone.querySelectorAll('.ag-tr-inline');
-              for (var i = 0; i < inlines.length; i++) inlines[i].remove();
-              return (clone.innerText || clone.textContent || '').trim();
-            }
-
-            function isCandidate(el) {
-              if (!el || el.nodeType !== 1 || isSkipped(el)) return false;
-              if (el.querySelector(BLOCK_SELECTOR)) return false;
-              return needsTranslation(extractOriginalText(el));
-            }
-
-            function applyTranslation(el, translated) {
-              if (!el || !el.isConnected) return;
-              el.dataset.agTrState = 'done';
-              el.dataset.agTrText = translated;
-              var existing = el.querySelector(':scope > .ag-tr-inline');
-              if (!existing) {
-                existing = document.createElement('span');
-                existing.className = 'ag-tr-inline';
-                existing.setAttribute('data-ag-tr-ignore', '1');
-                el.appendChild(existing);
-              }
-              existing.textContent = translated;
-              syncElementMode(el);
-            }
-
-            function syncElementMode(el) {
-              var inline = el.querySelector(':scope > .ag-tr-inline');
-              if (!inline) return;
-              if (config.mode === 'off') {
-                inline.style.display = 'none';
-                restoreOrigWrapper(el);
-              } else if (config.mode === 'bilingual') {
-                inline.style.display = 'block';
-                restoreOrigWrapper(el);
-              } else if (config.mode === 'replace') {
-                inline.style.display = 'block';
-                wrapOrigChildren(el, inline);
-              }
-            }
-
-            function wrapOrigChildren(el, inline) {
-              if (el.querySelector(':scope > .ag-tr-orig-hidden')) return;
-              var wrapper = document.createElement('span');
-              wrapper.className = 'ag-tr-orig-hidden';
-              var children = Array.from(el.childNodes);
-              for (var i = 0; i < children.length; i++) {
-                if (children[i] !== inline) wrapper.appendChild(children[i]);
-              }
-              el.insertBefore(wrapper, inline);
-            }
-
-            function restoreOrigWrapper(el) {
-              var wrapper = el.querySelector(':scope > .ag-tr-orig-hidden');
-              if (!wrapper) return;
-              while (wrapper.firstChild) el.insertBefore(wrapper.firstChild, wrapper);
-              wrapper.remove();
-            }
-
-            function enqueueElement(el) {
-              if (config.mode === 'off' || !el || !el.isConnected) return;
-              if (el.dataset.agTrState === 'done') { syncElementMode(el); return; }
-              if (el.dataset.agTrState === 'pending') return;
-              var text = extractOriginalText(el);
-              if (!needsTranslation(text)) return;
-              if (textCache.has(text)) { applyTranslation(el, textCache.get(text)); return; }
-              el.dataset.agTrState = 'pending';
-              queue.push({ el: el, text: text });
-              if (!flushTimer) flushTimer = setTimeout(flushQueue, 180);
-            }
-
-            function flushQueue() {
-              flushTimer = null;
-              if (config.mode === 'off' || queue.length === 0) { queue = []; return; }
-              var batch = [], totalChars = 0;
-              while (queue.length > 0 && batch.length < 12 && totalChars < 1600) {
-                var item = queue.shift();
-                if (!item.el.isConnected) continue;
-                batch.push(item);
-                totalChars += item.text.length;
-              }
-              if (batch.length === 0) return;
-              if (queue.length > 0) flushTimer = setTimeout(flushQueue, 220);
-
-              var requestId = 'tr_' + (++reqSeq);
-              var texts = batch.map(function (b) { return b.text; });
-              setStatus('正在翻译 ' + texts.length + ' 段...');
-              callbacks.set(requestId, function (res) {
-                if (res.error || !Array.isArray(res.translations)) {
-                  setStatus('翻译失败：' + (res.error || '未知错误'));
-                  for (var i = 0; i < batch.length; i++) {
-                    if (batch[i].el.isConnected) delete batch[i].el.dataset.agTrState;
-                  }
-                  return;
-                }
-                setStatus('');
-                for (var j = 0; j < batch.length; j++) {
-                  var translated = res.translations[j];
-                  if (typeof translated === 'string' && translated.trim()) {
-                    textCache.set(batch[j].text, translated.trim());
-                    applyTranslation(batch[j].el, translated.trim());
-                  } else {
-                    delete batch[j].el.dataset.agTrState;
-                  }
-                }
-              });
-
-              postNative({
-                action: 'translate',
-                id: requestId,
-                texts: texts,
-                engine: config.engine,
-                apiUrl: config.apiUrl,
-                apiKey: config.apiKey,
-                model: config.model
-              });
-            }
-
-            var io = new IntersectionObserver(function (entries) {
-              if (config.mode === 'off') return;
-              for (var i = 0; i < entries.length; i++) {
-                if (entries[i].isIntersecting) enqueueElement(entries[i].target);
-              }
-            }, { rootMargin: '240px 0px' });
-
-            function scanRoot(root) {
-              if (!root || config.mode === 'off') return;
-              var nodes = root.querySelectorAll ? root.querySelectorAll(BLOCK_SELECTOR) : [];
-              for (var i = 0; i < nodes.length; i++) {
-                var el = nodes[i];
-                if (el.dataset.agTrObserved) continue;
-                if (isCandidate(el)) { el.dataset.agTrObserved = '1'; io.observe(el); }
-              }
-            }
-
-            function applyMode(newMode) {
-              config.mode = newMode;
-              saveConfig();
-              document.body.classList.toggle('ag-tr-replace-mode', newMode === 'replace');
-              var fab = document.getElementById('ag-tr-fab');
-              if (fab) {
-                fab.classList.toggle('active', newMode !== 'off');
-                fab.textContent = newMode === 'bilingual' ? '双语' : (newMode === 'replace' ? '译文' : '译');
-              }
-              var allDone = document.querySelectorAll('[data-ag-tr-state="done"]');
-              for (var i = 0; i < allDone.length; i++) syncElementMode(allDone[i]);
-              if (newMode !== 'off') scanRoot(document.body);
-              updatePanelUI();
-            }
-
-            function setStatus(msg) {
-              var el = document.getElementById('ag-tr-status');
-              if (el) el.textContent = msg || '';
-            }
-
-            function updatePanelUI() {
-              var modeBtns = document.querySelectorAll('[data-ag-mode]');
-              for (var i = 0; i < modeBtns.length; i++) {
-                modeBtns[i].classList.toggle('active', modeBtns[i].getAttribute('data-ag-mode') === config.mode);
-              }
-              var engBtns = document.querySelectorAll('[data-ag-engine]');
-              for (var j = 0; j < engBtns.length; j++) {
-                engBtns[j].classList.toggle('active', engBtns[j].getAttribute('data-ag-engine') === config.engine);
-              }
-              var aiBox = document.getElementById('ag-tr-ai-box');
-              if (aiBox) aiBox.style.display = config.engine === 'openai' ? 'block' : 'none';
-            }
-
-            function buildUI() {
-              if (document.getElementById('ag-tr-root')) return;
-              injectStyles();
-
-              var root = document.createElement('div');
-              root.id = 'ag-tr-root';
-
-              var fab = document.createElement('div');
-              fab.id = 'ag-tr-fab';
-              fab.textContent = config.mode === 'bilingual' ? '双语' : (config.mode === 'replace' ? '译文' : '译');
-              if (config.mode !== 'off') fab.classList.add('active');
-              root.appendChild(fab);
-
-              var panel = document.createElement('div');
-              panel.id = 'ag-tr-panel';
-              panel.innerHTML = [
-                '<div class="ag-tr-title"><span>双语沉浸翻译</span><span id="ag-tr-close" style="cursor:pointer;opacity:0.7;padding:2px 6px;">✕</span></div>',
-                '<div class="ag-tr-row">',
-                '  <div class="ag-tr-btn" data-ag-mode="off">原文</div>',
-                '  <div class="ag-tr-btn" data-ag-mode="bilingual">双语对照</div>',
-                '  <div class="ag-tr-btn" data-ag-mode="replace">仅译文</div>',
-                '</div>',
-                '<div class="ag-tr-row">',
-                '  <div class="ag-tr-btn" data-ag-engine="google">Google 免费</div>',
-                '  <div class="ag-tr-btn" data-ag-engine="openai">自定义 AI API</div>',
-                '</div>',
-                '<div id="ag-tr-ai-box" style="display:none;">',
-                '  <label class="ag-tr-label">API 地址 (OpenAI 兼容)</label>',
-                '  <input id="ag-tr-url" class="ag-tr-input" type="url" placeholder="https://api.openai.com/v1/chat/completions" />',
-                '  <label class="ag-tr-label">API Key</label>',
-                '  <input id="ag-tr-key" class="ag-tr-input" type="password" placeholder="sk-..." />',
-                '  <label class="ag-tr-label">模型名称</label>',
-                '  <input id="ag-tr-model" class="ag-tr-input" type="text" placeholder="gpt-4o-mini / deepseek-chat" />',
-                '  <div class="ag-tr-row" style="margin-top:8px;margin-bottom:0;">',
-                '    <div id="ag-tr-save" class="ag-tr-btn active">保存配置</div>',
-                '  </div>',
-                '</div>',
-                '<div id="ag-tr-status" class="ag-tr-status"></div>'
-              ].join('');
-
-              document.body.appendChild(root);
-              document.body.appendChild(panel);
-
-              document.getElementById('ag-tr-url').value = config.apiUrl || '';
-              document.getElementById('ag-tr-key').value = config.apiKey || '';
-              document.getElementById('ag-tr-model').value = config.model || '';
-              updatePanelUI();
-
-              var dragStartY = 0, startBottom = 84, moved = false;
-              fab.addEventListener('touchstart', function (e) {
-                if (!e.touches.length) return;
-                dragStartY = e.touches[0].clientY;
-                startBottom = parseInt(getComputedStyle(root).bottom, 10) || 84;
-                moved = false;
-              }, { passive: true });
-              fab.addEventListener('touchmove', function (e) {
-                if (!e.touches.length) return;
-                var dy = dragStartY - e.touches[0].clientY;
-                if (Math.abs(dy) > 6) moved = true;
-                var nextBottom = Math.max(24, Math.min(window.innerHeight - 90, startBottom + dy));
-                root.style.bottom = nextBottom + 'px';
-              }, { passive: true });
-
-              fab.addEventListener('click', function () {
-                if (moved) return;
-                panel.classList.toggle('open');
-              });
-
-              document.getElementById('ag-tr-close').addEventListener('click', function () {
-                panel.classList.remove('open');
-              });
-
-              panel.addEventListener('click', function (e) {
-                var modeTarget = e.target.closest('[data-ag-mode]');
-                if (modeTarget) { applyMode(modeTarget.getAttribute('data-ag-mode')); return; }
-                var engTarget = e.target.closest('[data-ag-engine]');
-                if (engTarget) {
-                  config.engine = engTarget.getAttribute('data-ag-engine');
-                  saveConfig();
-                  updatePanelUI();
-                  return;
-                }
-              });
-
-              document.getElementById('ag-tr-save').addEventListener('click', function () {
-                config.apiUrl = document.getElementById('ag-tr-url').value.trim();
-                config.apiKey = document.getElementById('ag-tr-key').value.trim();
-                config.model = document.getElementById('ag-tr-model').value.trim();
-                saveConfig();
-                setStatus('配置已保存');
-                setTimeout(function () { setStatus(''); }, 2000);
-              });
-            }
-
-            var mo = new MutationObserver(function () {
-              if (config.mode !== 'off') scanRoot(document.body);
-            });
-
-            if (document.body) {
-              buildUI();
-              if (config.mode !== 'off') applyMode(config.mode);
-              mo.observe(document.body, { childList: true, subtree: true });
             }
           })();
           EOF
@@ -1160,25 +949,110 @@ jobs:
                           pass
 
           curated = {
-              "Home": "首页", "Dashboard": "控制台", "Projects": "项目", "Workspaces": "工作区",
-              "Workspace": "工作区", "Conversations": "对话", "Conversation": "对话",
-              "New Chat": "新建对话", "New Conversation": "新建对话", "New Project": "新建项目",
-              "Plugins": "插件", "Marketplace": "插件市场", "Extensions": "扩展", "Skills": "技能",
-              "Rules": "规则", "Automations": "自动化", "Settings": "设置", "Preferences": "偏好设置",
-              "Account": "账号", "Profile": "个人资料", "Billing": "账单", "Usage": "用量",
-              "Sign in": "登录", "Sign in with Google": "使用 Google 账号登录", "Sign out": "退出登录",
-              "Open web app": "打开网页应用", "Get started": "开始使用", "Download": "下载",
-              "Documentation": "文档", "Docs": "文档", "Help": "帮助", "Feedback": "反馈",
-              "Search": "搜索", "Select Model": "选择模型", "Model": "模型", "Models": "模型",
-              "Send": "发送", "Stop": "停止", "Retry": "重试", "Cancel": "取消", "Confirm": "确认",
-              "Save": "保存", "Delete": "删除", "Rename": "重命名", "Edit": "编辑", "Copy": "复制",
-              "Share": "分享", "Export": "导出", "Import": "导入", "Archive": "归档", "Close": "关闭",
-              "Open": "打开", "Continue": "继续", "Proceed": "继续执行", "Approve": "批准",
-              "Reject": "拒绝", "Allow": "允许", "Deny": "拒绝", "Refresh": "刷新", "Reload": "重新加载",
-              "History": "历史记录", "Recent": "最近", "Theme": "主题", "Light": "浅色", "Dark": "深色",
-              "System": "跟随系统", "Language": "语言", "General": "通用", "Appearance": "外观",
-              "Privacy": "隐私", "Security": "安全", "Notifications": "通知", "Terminal": "终端",
-              "Browser": "浏览器", "Files": "文件", "Artifacts": "产物", "Plan": "计划", "Review": "审查"
+              "Home": "首页",
+              "Dashboard": "控制台",
+              "Projects": "项目",
+              "Workspaces": "工作区",
+              "Workspace": "工作区",
+              "Conversations": "对话",
+              "Conversation": "对话",
+              "New Chat": "新建对话",
+              "New Conversation": "新建对话",
+              "New Project": "新建项目",
+              "New Workspace": "新建工作区",
+              "Plugins": "插件",
+              "Marketplace": "插件市场",
+              "Extensions": "扩展",
+              "Skills": "技能",
+              "Rules": "规则",
+              "Automations": "自动化",
+              "Schedules": "定时任务",
+              "Settings": "设置",
+              "Preferences": "偏好设置",
+              "Account": "账号",
+              "Profile": "个人资料",
+              "Billing": "账单",
+              "Usage": "用量",
+              "Sign in": "登录",
+              "Sign in with Google": "使用 Google 账号登录",
+              "Sign out": "退出登录",
+              "Log in": "登录",
+              "Log out": "退出登录",
+              "Open web app": "打开网页应用",
+              "Get started": "开始使用",
+              "Download": "下载",
+              "Documentation": "文档",
+              "Docs": "文档",
+              "Help": "帮助",
+              "Feedback": "反馈",
+              "Search": "搜索",
+              "Search conversations": "搜索对话",
+              "Search projects": "搜索项目",
+              "Select Model": "选择模型",
+              "Model": "模型",
+              "Models": "模型",
+              "Send": "发送",
+              "Stop": "停止",
+              "Retry": "重试",
+              "Cancel": "取消",
+              "Confirm": "确认",
+              "Save": "保存",
+              "Delete": "删除",
+              "Rename": "重命名",
+              "Edit": "编辑",
+              "Copy": "复制",
+              "Copied": "已复制",
+              "Share": "分享",
+              "Export": "导出",
+              "Import": "导入",
+              "Archive": "归档",
+              "Archived": "已归档",
+              "Pin": "置顶",
+              "Unpin": "取消置顶",
+              "Star": "收藏",
+              "Unstar": "取消收藏",
+              "Close": "关闭",
+              "Open": "打开",
+              "Continue": "继续",
+              "Proceed": "继续执行",
+              "Approve": "批准",
+              "Reject": "拒绝",
+              "Allow": "允许",
+              "Deny": "拒绝",
+              "Refresh": "刷新",
+              "Reload": "重新加载",
+              "Loading...": "加载中...",
+              "Thinking...": "思考中...",
+              "Running...": "运行中...",
+              "Completed": "已完成",
+              "Failed": "失败",
+              "Pending": "等待中",
+              "In Progress": "进行中",
+              "History": "历史记录",
+              "Recent": "最近",
+              "All": "全部",
+              "Active": "活跃",
+              "Theme": "主题",
+              "Light": "浅色",
+              "Dark": "深色",
+              "System": "跟随系统",
+              "Language": "语言",
+              "General": "通用",
+              "Appearance": "外观",
+              "Privacy": "隐私",
+              "Security": "安全",
+              "Notifications": "通知",
+              "Keyboard Shortcuts": "快捷键",
+              "Terminal": "终端",
+              "Browser": "浏览器",
+              "Files": "文件",
+              "Artifacts": "产物",
+              "Plan": "计划",
+              "Review": "审查",
+              "Software Engineering": "软件工程",
+              "Knowledge Work": "知识工作",
+              "Ask anything...": "输入任何问题...",
+              "Type a message...": "输入消息..."
           }
           merged.update(curated)
 
@@ -1260,16 +1134,16 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
-          rm -rf Payload Antigravity-bilingual-unsigned.ipa
+          rm -rf Payload Antigravity-zh-notify-unsigned.ipa
           mkdir -p Payload
           cp -R build/Release-iphoneos/Antigravity.app Payload/
           rm -rf Payload/Antigravity.app/_CodeSignature
-          zip -qr Antigravity-bilingual-unsigned.ipa Payload
-          ls -lh Antigravity-bilingual-unsigned.ipa
+          zip -qr Antigravity-zh-notify-unsigned.ipa Payload
+          ls -lh Antigravity-zh-notify-unsigned.ipa
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Antigravity-bilingual-unsigned-ipa
-          path: Antigravity-bilingual-unsigned.ipa
+          name: Antigravity-zh-notify-unsigned-ipa
+          path: Antigravity-zh-notify-unsigned.ipa
           retention-days: 30
